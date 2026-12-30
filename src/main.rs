@@ -1,6 +1,8 @@
 #[cfg(not(windows))]
 use elmb_boot_fix::READ_FAILED;
-use elmb_boot_fix::{Ddc, enable, install_should_abort, log_to_file, probe};
+use elmb_boot_fix::{
+    Ddc, LEGACY_PS1_FILES, elmb_source_exe, enable, install_should_abort, log_to_file, probe,
+};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -48,7 +50,7 @@ fn run_enable(ddc: &mut dyn Ddc) -> ExitCode {
 
 #[cfg(windows)]
 fn make_windows_ddc() -> elmb_boot_fix::windows_backend::WindowsDdc {
-    elmb_boot_fix::windows_backend::WindowsDdc
+    elmb_boot_fix::windows_backend::WindowsDdc::default()
 }
 
 #[cfg(not(windows))]
@@ -88,7 +90,17 @@ fn target_dir() -> Result<PathBuf, String> {
     Ok(PathBuf::from(profile).join("Tools").join("elmb"))
 }
 
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
 fn copy_file_overwrite(src: &Path, dst: &Path) -> Result<(), String> {
+    if same_file(src, dst) {
+        return Ok(());
+    }
     fs::copy(src, dst)
         .map(|_| ())
         .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))
@@ -136,15 +148,17 @@ fn run_install(ddc: &mut dyn Ddc) -> ExitCode {
         }
     };
     let exe_dir = current.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let src_elmb = if current
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("elmb"))
-    {
-        current.clone()
-    } else {
-        exe_dir.join("elmb.exe")
+    let Some(src_elmb) = elmb_source_exe(&current) else {
+        eprintln!("install error: cannot locate elmb binary");
+        return ExitCode::from(1);
     };
+    if !src_elmb.exists() {
+        eprintln!(
+            "install error: {} not found (keep elmb.exe and elmb-runner.exe together)",
+            src_elmb.display()
+        );
+        return ExitCode::from(1);
+    }
     let src_runner = exe_dir.join("elmb-runner.exe");
     if let Err(e) = fs::create_dir_all(&target) {
         eprintln!("install error: create {}: {e}", target.display());
@@ -157,9 +171,23 @@ fn run_install(ddc: &mut dyn Ddc) -> ExitCode {
         return ExitCode::from(1);
     }
     let has_runner = src_runner.exists();
-    if has_runner && let Err(e) = copy_file_overwrite(&src_runner, &dst_runner) {
-        eprintln!("install error: {e}");
-        return ExitCode::from(1);
+    if has_runner {
+        if let Err(e) = copy_file_overwrite(&src_runner, &dst_runner) {
+            eprintln!("install error: {e}");
+            return ExitCode::from(1);
+        }
+    } else {
+        eprintln!(
+            "warning: {} not found; Startup will run elmb.exe enable (console window may flash)",
+            src_runner.display()
+        );
+    }
+    // Migrate from the old PowerShell installer: remove its Startup shim and
+    // copied scripts so the two logon launchers cannot coexist.
+    let legacy_vbs = startup.join("elmb.vbs");
+    let _ = fs::remove_file(&legacy_vbs);
+    for f in LEGACY_PS1_FILES {
+        let _ = fs::remove_file(target.join(f));
     }
     let lnk = startup.join("elmb.lnk");
     let link_res = if has_runner {
@@ -213,6 +241,7 @@ fn run_uninstall() -> ExitCode {
     };
     let lnk = startup.join("elmb.lnk");
     let _ = fs::remove_file(&lnk);
+    let _ = fs::remove_file(startup.join("elmb.vbs"));
     let _ = fs::remove_dir_all(&target);
     println!("Removed {} and {}", lnk.display(), target.display());
     ExitCode::SUCCESS

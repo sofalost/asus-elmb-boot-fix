@@ -51,10 +51,23 @@ Le dépôt d'origine n'avait aucun test. Tests de caractérisation ajoutés
 - `install` vérifie le probe puis lance `enable` dans le même processus ; il
   n'invoque plus `powershell.exe`.
 - Log écrit en UTF-8 sans BOM (PowerShell 5.1 `Out-File -Encoding utf8` en
-  mettait un) ; horodatage local identique `yyyy-MM-dd HH:mm:ss`.
-- `%APPDATA%` est utilisé pour le dossier Démarrage (équivalent de
-  `[Environment]::GetFolderPath('Startup')`).
+  mettait un) ; fins de ligne CRLF sur Windows comme `Out-File`, horodatage
+  local identique `yyyy-MM-dd HH:mm:ss`.
+- Dossier Démarrage résolu par `SHGetKnownFolderPath(FOLDERID_Startup)` comme
+  `[Environment]::GetFolderPath('Startup')` (redirections de profil gérées).
 - `elmb` sans argument fait `enable` (comme `enable_elmb.ps1` seul).
+- Migration : `install` supprime l'ancien `elmb.vbs` du Démarrage et les anciens
+  `.ps1` de `Tools\elmb` ; `uninstall` retire aussi `elmb.vbs`. Les deux
+  lanceurs ne peuvent plus coexister.
+- `install` copie l'exécutable courant (même renommé) vers `elmb.exe` ; si
+  `elmb-runner.exe` manque à côté, il avertit sur stderr et crée le raccourci
+  vers `elmb.exe enable` (fenêtre console possible).
+- Les handles physiques sont détruits par `DestroyPhysicalMonitors` à la fin de
+  la vie de `WindowsDdc` (l'original les laissait au processus) ; COM est
+  initialisé/désinitialisé proprement.
+- Un échec de `EnumDisplayMonitors` ou de `GetPhysicalMonitorsFromHMONITOR` sur
+  un HMONITOR est ignoré comme dans `ddc.ps1` au lieu de faire échouer toute
+  l'énumération.
 
 ## Quirks préservés
 
@@ -70,11 +83,11 @@ Le dépôt d'origine n'avait aucun test. Tests de caractérisation ajoutés
 
 ## Vérifications
 
-- `cargo test` : 14 passed, 0 failed.
+- `cargo test` : 15 passed, 0 failed.
 - `cargo clippy --all-targets -- -D warnings` : OK (cible Linux).
 - `cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings` : OK.
 - `cargo build --release --target x86_64-pc-windows-gnu` : OK
-  (`elmb.exe` 335 872 octets, `elmb-runner.exe` 302 080 octets).
+  (`elmb.exe` / `elmb-runner.exe`, sous-systèmes console/GUI vérifiés).
 
 Non testé : exécution réelle sur Windows et validation matérielle DDC/CI (un
 seul moniteur validé par le dépôt d'origine, ASUS ROG Swift PG27AQWP-W) ; le

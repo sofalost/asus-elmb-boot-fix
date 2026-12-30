@@ -39,7 +39,7 @@ impl Ddc for NoDdc {
 
 fn main() {
     #[cfg(windows)]
-    let mut ddc = elmb_boot_fix::windows_backend::WindowsDdc;
+    let mut ddc = elmb_boot_fix::windows_backend::WindowsDdc::default();
     #[cfg(not(windows))]
     let mut ddc = NoDdc;
     enable(

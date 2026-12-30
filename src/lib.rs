@@ -7,7 +7,7 @@
 use std::fmt::Display;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const VCP_ELMB: u8 = 0xEE;
@@ -178,7 +178,9 @@ pub fn append_log_line(path: &Path, timestamp: &str, message: &str) {
         let _ = fs::remove_file(path);
     }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{timestamp} {message}");
+        // PowerShell Out-File writes CRLF on Windows; keep the same bytes there.
+        const LINE_END: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+        let _ = write!(f, "{timestamp} {message}{LINE_END}");
     }
 }
 
@@ -190,24 +192,82 @@ pub fn log_to_file(path: &Path, message: impl Display) {
     append_log_line(path, &local_timestamp(), &message.to_string());
 }
 
+/// Legacy PowerShell files copied to %USERPROFILE%\Tools\elmb by the old installer.
+pub const LEGACY_PS1_FILES: [&str; 3] = ["enable_elmb.ps1", "ddc.ps1", "probe.ps1"];
+
+/// Pick the console binary to install: the current executable, unless it is
+/// `elmb-runner.exe`, in which case the sibling `elmb.exe` is used.
+pub fn elmb_source_exe(current: &Path) -> Option<PathBuf> {
+    let stem = current.file_stem().and_then(|s| s.to_str());
+    if stem.is_some_and(|s| s.eq_ignore_ascii_case("elmb-runner")) {
+        current.parent().map(|d| d.join("elmb.exe"))
+    } else {
+        Some(current.to_path_buf())
+    }
+}
+
 #[cfg(windows)]
 pub mod windows_backend {
     use super::{Ddc, Monitor, READ_FAILED, VCP_ELMB};
     use std::path::{Path, PathBuf};
     use windows::Win32::Devices::Display::{
-        GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, PHYSICAL_MONITOR,
-        SetVCPFeature,
+        DestroyPhysicalMonitors, GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply,
+        PHYSICAL_MONITOR, SetVCPFeature,
     };
-    use windows::Win32::Foundation::{HANDLE, LPARAM, RECT, TRUE};
+    use windows::Win32::Foundation::{HANDLE, LPARAM, RECT, RPC_E_CHANGED_MODE, TRUE};
     use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        IPersistFile,
+        CoTaskMemFree, CoUninitialize, IPersistFile,
     };
-    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Startup, IShellLinkW, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath, ShellLink,
+    };
     use windows::core::{BOOL, HSTRING, Interface};
 
-    pub struct WindowsDdc;
+    #[derive(Default)]
+    pub struct WindowsDdc {
+        /// Physical monitor handles returned by dxva2, kept alive until drop.
+        owned: Vec<PHYSICAL_MONITOR>,
+    }
+
+    impl Drop for WindowsDdc {
+        fn drop(&mut self) {
+            if self.owned.is_empty() {
+                return;
+            }
+            // SAFETY: every element of `owned` was returned by a successful
+            // GetPhysicalMonitorsFromHMONITOR call and is destroyed exactly once
+            // here; the slice length matches the number of handles.
+            let _ = unsafe { DestroyPhysicalMonitors(&self.owned) };
+        }
+    }
+
+    struct ComGuard(bool);
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: called on the same thread after CoInitializeEx
+                // returned S_OK/S_FALSE, exactly once (balanced init).
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    fn com_init() -> Result<ComGuard, String> {
+        // SAFETY: pvReserved is null and dwCoInit is a valid COINIT value.
+        // The HRESULT is checked; CoUninitialize is only called for S_OK/S_FALSE.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Ok(ComGuard(true))
+        } else if hr == RPC_E_CHANGED_MODE {
+            // COM already initialized by the caller in another mode: do not uninit.
+            Ok(ComGuard(false))
+        } else {
+            Err(format!("CoInitializeEx: {hr:?}"))
+        }
+    }
 
     unsafe extern "system" fn enum_proc(
         hmonitor: HMONITOR,
@@ -215,6 +275,9 @@ pub mod windows_backend {
         _rect: *mut RECT,
         lparam: LPARAM,
     ) -> BOOL {
+        // SAFETY: EnumDisplayMonitors invokes this callback synchronously with
+        // the lparam passed in `monitors()`: a pointer to a live Vec<HMONITOR>
+        // exclusively borrowed for the duration of that call.
         let list = unsafe { &mut *(lparam.0 as *mut Vec<HMONITOR>) };
         list.push(hmonitor);
         TRUE
@@ -228,35 +291,40 @@ pub mod windows_backend {
     impl Ddc for WindowsDdc {
         fn monitors(&mut self) -> Result<Vec<Monitor>, String> {
             let mut hmonitors: Vec<HMONITOR> = Vec::new();
-            let ok = unsafe {
-                EnumDisplayMonitors(
+            // SAFETY: null HDC/clip are valid; `enum_proc` is a valid callback
+            // and `lparam` points to `hmonitors`, which lives and is exclusively
+            // borrowed during the synchronous call. The return value is ignored
+            // like the original ddc.ps1 and whatever was enumerated is kept.
+            unsafe {
+                let _ = EnumDisplayMonitors(
                     None,
                     None,
                     Some(enum_proc),
                     LPARAM(&mut hmonitors as *mut _ as isize),
-                )
-            };
-            if !ok.as_bool() {
-                return Err("EnumDisplayMonitors failed".to_string());
+                );
             }
             let mut out = Vec::new();
             for hm in hmonitors {
                 let mut arr = [PHYSICAL_MONITOR::default()];
-                unsafe {
-                    GetPhysicalMonitorsFromHMONITOR(hm, &mut arr)
-                        .map_err(|e| format!("GetPhysicalMonitorsFromHMONITOR: {e}"))?;
+                // SAFETY: `hm` is an HMONITOR just returned by
+                // EnumDisplayMonitors; `arr` is one initialized writable
+                // PHYSICAL_MONITOR slot and the API writes at most its length.
+                // Failures are skipped like the original foreach body.
+                if unsafe { GetPhysicalMonitorsFromHMONITOR(hm, &mut arr) }.is_err() {
+                    continue;
                 }
                 // Original ddc.ps1 requested a single physical monitor per
                 // HMONITOR; keep the first one.
-                let pm = &arr[0];
+                let pm = arr[0];
+                self.owned.push(pm);
+                // SAFETY: PHYSICAL_MONITOR is packed(1), so the field pointer is
+                // unaligned; read_unaligned copies the [u16; 128] value without
+                // creating a misaligned reference, and any bits are valid u16.
+                let desc: [u16; 128] =
+                    unsafe { std::ptr::addr_of!(pm.szPhysicalMonitorDescription).read_unaligned() };
                 out.push(Monitor {
                     handle: pm.hPhysicalMonitor.0 as usize,
-                    description: {
-                        let desc: [u16; 128] = unsafe {
-                            std::ptr::addr_of!(pm.szPhysicalMonitorDescription).read_unaligned()
-                        };
-                        wide_to_string(&desc)
-                    },
+                    description: wide_to_string(&desc),
                 });
             }
             Ok(out)
@@ -265,6 +333,9 @@ pub mod windows_backend {
         fn read_elmb(&mut self, handle: usize) -> u32 {
             let mut cur: u32 = 0;
             let mut max: u32 = 0;
+            // SAFETY: `handle` was produced by `monitors()` from a
+            // PHYSICAL_MONITOR kept live in `self.owned`; the out-pointers
+            // reference initialized u32 locals for the duration of the call.
             let ok = unsafe {
                 GetVCPFeatureAndVCPFeatureReply(
                     HANDLE(handle as *mut _),
@@ -278,18 +349,25 @@ pub mod windows_backend {
         }
 
         fn write_elmb(&mut self, handle: usize, value: u32) -> bool {
+            // SAFETY: `handle` comes from an owned PHYSICAL_MONITOR handle as in
+            // read_elmb; VCP 0xEE and `value` are plain data passed by value.
             unsafe { SetVCPFeature(HANDLE(handle as *mut _), VCP_ELMB, value) != 0 }
         }
     }
 
     pub fn startup_dir() -> Result<PathBuf, String> {
-        let appdata = std::env::var("APPDATA").map_err(|_| "APPDATA not set".to_string())?;
-        Ok(PathBuf::from(appdata)
-            .join("Microsoft")
-            .join("Windows")
-            .join("Start Menu")
-            .join("Programs")
-            .join("Startup"))
+        // SAFETY: FOLDERID_Startup is a valid static GUID, flags 0 and a null
+        // token are valid; on success the API returns a CoTaskMem-allocated
+        // NUL-terminated UTF-16 string freed once below.
+        let pw = unsafe { SHGetKnownFolderPath(&FOLDERID_Startup, KNOWN_FOLDER_FLAG(0), None) }
+            .map_err(|e| format!("SHGetKnownFolderPath(Startup): {e}"))?;
+        // SAFETY: the returned PWSTR is CoTaskMem-allocated, valid and
+        // NUL-terminated until CoTaskMemFree below.
+        let converted = unsafe { pw.to_string() };
+        // SAFETY: `pw` was allocated by SHGetKnownFolderPath and not freed yet.
+        unsafe { CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void)) };
+        let s = converted.map_err(|e| format!("Startup path is not valid UTF-16: {e}"))?;
+        Ok(PathBuf::from(s))
     }
 
     /// Create a shortcut (.lnk) in the user's Startup folder via IShellLinkW.
@@ -299,9 +377,9 @@ pub mod windows_backend {
         args: &str,
         working_dir: &Path,
     ) -> Result<(), String> {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        let _com = com_init()?;
+        // SAFETY: COM is initialized on this thread by `_com`; ShellLink is a
+        // valid coclass and CoCreateInstance returns an owned IShellLinkW.
         let link: IShellLinkW = unsafe {
             CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("CoCreateInstance(ShellLink): {e}"))?
@@ -309,6 +387,9 @@ pub mod windows_backend {
         let target_w = HSTRING::from(target.as_os_str());
         let wd_w = HSTRING::from(working_dir.as_os_str());
         let args_w = HSTRING::from(args);
+        let lnk_w = HSTRING::from(lnk_path.as_os_str());
+        // SAFETY: `link` is a live IShellLinkW; HSTRING arguments outlive each
+        // call and are valid null-terminated UTF-16; error HRESULTs are mapped.
         unsafe {
             link.SetPath(&target_w)
                 .map_err(|e| format!("SetPath: {e}"))?;
@@ -318,9 +399,12 @@ pub mod windows_backend {
             }
             link.SetWorkingDirectory(&wd_w)
                 .map_err(|e| format!("SetWorkingDirectory: {e}"))?;
+            // SAFETY: QueryInterface for IPersistFile on a live IShellLinkW
+            // returns an owned interface of the requested type.
             let persist: IPersistFile =
                 link.cast().map_err(|e| format!("cast IPersistFile: {e}"))?;
-            let lnk_w = HSTRING::from(lnk_path.as_os_str());
+            // SAFETY: `persist` is a live IPersistFile and `lnk_w` is a valid
+            // HSTRING path; fRemember=true saves the shortcut to that path.
             persist
                 .Save(&lnk_w, true)
                 .map_err(|e| format!("IPersistFile::Save: {e}"))?;
@@ -585,6 +669,29 @@ mod tests {
                 + "ts line
 "
                 .len()
+        );
+    }
+
+    #[test]
+    fn elmb_source_exe_handles_renamed_binary_and_runner() {
+        let dir = Path::new("/opt/elmb");
+        assert_eq!(
+            elmb_source_exe(&dir.join("elmb.exe")),
+            Some(dir.join("elmb.exe"))
+        );
+        assert_eq!(
+            elmb_source_exe(&dir.join("renamed.exe")),
+            Some(dir.join("renamed.exe"))
+        );
+        assert_eq!(
+            elmb_source_exe(&dir.join("elmb-runner.exe")),
+            Some(dir.join("elmb.exe"))
+        );
+        let opt = elmb_source_exe(&dir.join("elmb-runner.exe")).unwrap();
+        assert_eq!(opt, dir.join("elmb.exe"));
+        assert_eq!(
+            elmb_source_exe(&PathBuf::from("elmb-runner.exe")),
+            Some(PathBuf::from("elmb.exe"))
         );
     }
 
