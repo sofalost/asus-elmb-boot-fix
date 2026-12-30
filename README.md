@@ -8,9 +8,9 @@ On many ASUS gaming monitors ELMB is reachable through DDC/CI as VCP code `0xEE`
 
 ## What this does
 
-`enable_elmb.ps1` enumerates the physical monitors through `EnumDisplayMonitors` + `GetPhysicalMonitorsFromHMONITOR`, then writes VCP `0xEE = 1` to each monitor that answers DDC/CI and reads the value back to confirm.
+`elmb enable` enumerates the physical monitors through `EnumDisplayMonitors` + `GetPhysicalMonitorsFromHMONITOR`, then writes VCP `0xEE = 1` to each monitor that answers DDC/CI and reads the value back to confirm.
 
-- Pure `dxva2.dll` / `user32.dll` P/Invoke — no external tools, no driver, no admin rights.
+- Native Rust binary, pure `dxva2.dll` / `user32.dll` calls — no PowerShell, no external tools, no driver, no admin rights.
 - Retries for up to ~45 s, because monitors are usually not ready to answer DDC when logon scripts fire.
 - Idempotent: monitors already at `1` are left alone, the loop exits early once every answering monitor reads back `1`.
 - Logs each attempt to `%LOCALAPPDATA%\elmb_boot.log`.
@@ -26,7 +26,7 @@ On many ASUS gaming monitors ELMB is reachable through DDC/CI as VCP code `0xEE`
 Run the read-only probe before installing anything:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File probe.ps1
+elmb.exe probe
 ```
 
 ```
@@ -38,7 +38,7 @@ Physical monitors: 2
 1 of 2 monitor(s) implement VCP 0xEE.
 ```
 
-`install.ps1` runs this first and aborts if no monitor answers.
+`elmb.exe install` runs this first and aborts if no monitor answers.
 
 ### Even when `0xEE` is supported
 
@@ -54,15 +54,29 @@ If the log shows `readback=0` run after run, fix the mode in the OSD first, then
 
 - Windows 10/11.
 - DDC/CI **enabled in the monitor OSD** (on ASUS: *OSD Setup → DDC/CI → On*). Enabled by default on most ASUS gaming monitors.
-- Windows PowerShell 5.1 (ships with Windows). No PowerShell modules required.
+- No PowerShell modules, no runtime.
+
+## Build
+
+```powershell
+cargo build --release
+```
+
+From Linux/WSL, cross-compiling with MinGW also works:
+
+```sh
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+This produces `elmb.exe` (console CLI) and `elmb-runner.exe` (Windows-subsystem logon runner). Keep both files together.
 
 ## Install
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
+elmb.exe install
 ```
 
-That copies the scripts to `%USERPROFILE%\Tools\elmb\`, drops `elmb.vbs` into your Startup folder, and runs the fix once so you can see it work.
+That copies `elmb.exe` and `elmb-runner.exe` to `%USERPROFILE%\Tools\elmb\`, creates an `elmb.lnk` shortcut in your Startup folder pointing to `elmb-runner.exe` (no console window), removes any legacy `elmb.vbs` / `.ps1` files from the old PowerShell installer, and runs the fix once so you can see it work.
 
 ### Verify
 
@@ -74,11 +88,20 @@ A clean run ends with `exit success=True`, and every supported monitor shows `re
 
 ### Alternative: Task Scheduler
 
-Prefer a delayed, non-Startup launch? Skip `install.ps1` and register the script directly:
+Prefer a delayed, non-Startup launch? Skip `elmb install` and register the runner directly:
 
 ```
 schtasks /Create /TN "ELMB Boot" /SC ONLOGON /DELAY 0000:30 /RL LIMITED ^
-  /TR "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File %USERPROFILE%\Tools\elmb\enable_elmb.ps1"
+  /TR "%USERPROFILE%\Tools\elmb\elmb-runner.exe"
+```
+
+## CLI
+
+```
+elmb probe       read-only: report which monitors answer VCP 0xEE
+elmb enable      write 0xEE = 1 with retries (also the default command)
+elmb install     copy binaries to %USERPROFILE%\Tools\elmb and run at logon
+elmb uninstall   remove the Startup shortcut and %USERPROFILE%\Tools\elmb
 ```
 
 ## Troubleshooting
@@ -95,15 +118,15 @@ schtasks /Create /TN "ELMB Boot" /SC ONLOGON /DELAY 0000:30 /RL LIMITED ^
 
 | File | Role |
 | --- | --- |
-| `ddc.ps1` | DDC/CI P/Invoke layer, shared by the two scripts below. |
-| `probe.ps1` | Read-only: reports which monitors answer VCP `0xEE`. |
-| `enable_elmb.ps1` | The fix: writes `0xEE = 1` with retries. |
-| `install.ps1` | Copies the scripts, adds the Startup shim, `-Uninstall` to remove. |
+| `src/lib.rs` | DDC/CI logic, probe/enable/install logic, log rotation and Windows backend (dxva2, Startup shortcut). |
+| `src/main.rs` | `elmb` console CLI: `probe`, `enable`, `install`, `uninstall`. |
+| `src/bin/elmb-runner.rs` | Windows-subsystem logon runner (no console window). |
+| `Cargo.toml` | Crate definition (`windows` 0.101 bindings). |
 
 ## Uninstall
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Uninstall
+elmb.exe uninstall
 ```
 
 ## License

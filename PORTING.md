@@ -92,3 +92,9 @@ Le dépôt d'origine n'avait aucun test. Tests de caractérisation ajoutés
 Non testé : exécution réelle sur Windows et validation matérielle DDC/CI (un
 seul moniteur validé par le dépôt d'origine, ASUS ROG Swift PG27AQWP-W) ; le
 raccourci COM n'a pas pu être exercé ici.
+
+## Transition
+
+- Les scripts PowerShell d'origine (`ddc.ps1`, `enable_elmb.ps1`, `probe.ps1`,
+  `install.ps1`) sont supprimés du dépôt ; le README documente la CLI Rust
+  (`elmb probe|enable|install|uninstall`, `elmb-runner.exe`).
